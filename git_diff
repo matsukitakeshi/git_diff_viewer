@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# git_diff - ベースブランチとの差分を、畳まずに前後の文脈付きで見るためのコマンド
+#
+#   git_diff [base] [options] [-- path...]
+#
+# 比較は GitHub の PR と同じ「merge-base(base, target) → target」。
+# 端末では専用設定の nvim + diffview.nvim で表示 (普段の nvim 設定には依存しない)、
+# パイプ・リダイレクト・Claude Code から実行したときは色なしのプレーンテキストで出力する。
+set -euo pipefail
+
+script_dir=$(dirname "$(realpath "$0")")
+
+# fzf の Ctrl-O から呼ばれる内部モード: nvim で左右比較 (折りたたみ無し)
+if [[ "${1:-}" == "--nvim-diff" ]]; then
+  file="$2"
+  cd "$(git rev-parse --show-toplevel)"
+  tmp_dir=$(mktemp -d)
+  trap 'rm -rf "$tmp_dir"' EXIT
+  left="$tmp_dir/BASE_$(basename "$file")"
+  git show "$GIT_DIFF_MB:$file" >"$left" 2>/dev/null || : >"$left"
+  if [[ -n "${GIT_DIFF_RIGHT:-}" ]]; then
+    right="$tmp_dir/HEAD_$(basename "$file")"
+    git show "$GIT_DIFF_RIGHT:$file" >"$right" 2>/dev/null || : >"$right"
+  else
+    right="$file"   # 作業ツリーのファイルをそのまま開く (編集可)
+    [[ -e "$right" ]] || right="$tmp_dir/DELETED"
+  fi
+  NVIM_APPNAME=git_diff nvim -u "$(dirname "$(realpath "$0")")/nvim/init.lua" \
+    -d "$left" "$right" -c 'windo set nofoldenable' -c 'wincmd l'
+  exit 0
+fi
+
+usage() {
+  cat <<'EOF'
+使い方: git_diff [base] [target] [options] [-- path...]
+
+  base             比較元ブランチ (省略時: develop → main → master の順で探す)
+  target           比較先 (省略時: 現在のブランチ)
+                   ※ develop にいて `git_diff feature/xxx` のように先に進んでいる
+                     ブランチを渡した場合は、自動で develop...feature/xxx として扱う
+
+画面 (デフォルト): 専用 nvim でファイルツリー + 左右比較 (折りたたみ無し)
+  Tab / S-Tab: 次 / 前のファイル   ]c / [c: 次 / 前の変更   Enter: ファイルを開く
+  <Space>e: ファイルツリー表示切替   g?: キー一覧   q: 終了
+
+表示:
+  -U N             前後に表示する行数 (デフォルト: 20)
+  -W, --func       変更を含む関数全体を表示
+  -A, --all        ファイル全体を表示 (文脈を一切省略しない)
+  -w               空白の変更を無視
+  -s, --stat       変更ファイル一覧と増減行数だけ表示
+  -t, --wt         未コミットの変更も含める (merge-base → 作業ツリー)
+
+モード:
+  -p, --pager      nvim ではなく less / delta でテキスト表示
+  -f, --fzf        fzf でファイルを選びながらプレビュー
+                     Enter: そのファイルの差分をページャで全表示
+                     Ctrl-O: nvim の左右比較 (折りたたみ無し) で開く
+  -o, --out [FILE] プレーンな差分をファイルに保存してパスを表示 (Claude に読ませる用)
+  -r, --review     Claude Code (サブスク) を起動して差分をレビューさせる
+  -h, --help       このヘルプ
+
+ページャ (less) 内: n / N で次 / 前のファイルへジャンプ、/ で検索、q で終了
+
+例:
+  git_diff                      # develop との差分
+  git_diff develop feature/xxx  # 今のブランチに関係なく develop...feature/xxx
+  git_diff main -U 50           # main との差分を前後 50 行付きで
+  git_diff develop -f           # ファイル単位で見る
+  git_diff develop -- src/api   # src/api 以下だけ
+EOF
+}
+
+# ブランチの解決 (ローカルに無ければ origin/ を使う)
+resolve_ref() {
+  local r
+  for r in "$1" "origin/$1"; do
+    git rev-parse --verify -q "$r^{commit}" >/dev/null && { echo "$r"; return 0; }
+  done
+  return 1
+}
+
+base=""
+target=""
+context=20
+func=0
+whole=0
+ignore_ws=0
+stat_only=0
+worktree=0
+mode="view"
+out_file=""
+paths=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -U) context="$2"; shift ;;
+    -U*) context="${1#-U}" ;;
+    -W|--func) func=1 ;;
+    -A|--all) whole=1 ;;
+    -w) ignore_ws=1 ;;
+    -s|--stat) stat_only=1 ;;
+    -t|--wt) worktree=1 ;;
+    -f|--fzf) mode="fzf" ;;
+    -p|--pager) mode="pager" ;;
+    -r|--review) mode="review" ;;
+    -o|--out)
+      mode="out"
+      if [[ $# -gt 1 && "$2" != -* ]]; then out_file="$2"; shift; fi ;;
+    --) shift; paths=("$@"); break ;;
+    -*) echo "不明なオプション: $1" >&2; usage >&2; exit 1 ;;
+    *)
+      if [[ -z "$base" ]]; then base="$1"
+      elif [[ -z "$target" && ${#paths[@]} -eq 0 ]] && resolve_ref "$1" >/dev/null; then target="$1"
+      else paths+=("$1"); fi ;;
+  esac
+  shift
+done
+
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "git リポジトリではありません" >&2; exit 1; }
+cd "$(git rev-parse --show-toplevel)"
+
+if [[ -z "$base" ]]; then
+  for b in develop main master; do
+    if ref=$(resolve_ref "$b"); then base="$ref"; break; fi
+  done
+  [[ -n "$base" ]] || { echo "base ブランチが見つかりません。引数で指定してください" >&2; exit 1; }
+else
+  ref=$(resolve_ref "$base") || { echo "ブランチが見つかりません: $base" >&2; exit 1; }
+  base="$ref"
+fi
+
+if [[ -n "$target" ]]; then
+  target=$(resolve_ref "$target")
+  worktree=0
+elif [[ "$(git rev-parse "$base")" != "$(git rev-parse HEAD)" ]] \
+    && git merge-base --is-ancestor HEAD "$base"; then
+  # 今いるブランチ (develop など) より base の方が先に進んでいる
+  # = 「今のブランチ...指定したブランチ」を見たいはず
+  target="$base"
+  base=$(git rev-parse --abbrev-ref HEAD)
+  [[ "$base" == HEAD ]] && base=$(git rev-parse --short HEAD)
+  worktree=0
+else
+  target=HEAD
+fi
+
+mb=$(git merge-base "$base" "$target")
+
+# git diff の引数を組み立てる
+diff_opts=(--find-renames)
+if (( whole )); then
+  diff_opts+=(-U999999)
+else
+  diff_opts+=("-U$context")
+  (( func )) && diff_opts+=(--function-context)
+fi
+(( ignore_ws )) && diff_opts+=(-w)
+if (( worktree )); then
+  range=("$mb")
+else
+  range=("$mb" "$target")
+fi
+
+git_d() { git --no-pager diff "$@"; }
+
+header() {
+  local head_desc
+  head_desc=$target
+  [[ "$head_desc" == HEAD ]] && head_desc=$(git rev-parse --abbrev-ref HEAD)
+  (( worktree )) && head_desc+=" + 未コミット"
+  echo "# $base ($(git rev-parse --short "$mb")) ... $head_desc"
+  git_d --shortstat "${range[@]}" -- "${paths[@]}"
+}
+
+pager() {
+  if command -v delta >/dev/null 2>&1; then
+    delta --line-numbers --navigate --paging=always
+  else
+    # n / N でファイル単位にジャンプできるよう diff 行を検索パターンに設定
+    less -R -X -i -p '^(diff --git|# )'
+  fi
+}
+
+# 専用 nvim (NVIM_APPNAME で普段の設定・プラグインと分離)
+run_nvim() {
+  NVIM_APPNAME=git_diff command nvim -u "$script_dir/nvim/init.lua" "$@"
+}
+
+if [[ "$mode" == view && -t 1 ]] && (( ! stat_only )); then
+  if command -v nvim >/dev/null; then
+    mode="nvim"
+  else
+    mode="pager"
+  fi
+fi
+
+if [[ "$mode" =~ ^(view|nvim|pager|fzf)$ ]] && (( ! stat_only )) \
+    && git_d --quiet "${range[@]}" -- "${paths[@]}"; then
+  header
+  echo "差分はありません"
+  exit 0
+fi
+
+case "$mode" in
+  nvim)
+    if [[ ! -d "${XDG_DATA_HOME:-$HOME/.local/share}/git_diff/lazy/diffview.nvim" ]]; then
+      echo "初回セットアップ中 (diffview.nvim などをインストール)..." >&2
+      run_nvim --headless "+Lazy! install" +qa >/dev/null 2>&1
+    fi
+    if (( worktree )); then
+      rev="$mb"
+    else
+      rev="$mb..$target"
+    fi
+    dv="DiffviewOpen $rev"
+    (( ${#paths[@]} )) && dv+=" -- ${paths[*]}"
+    exec env NVIM_APPNAME=git_diff nvim -u "$script_dir/nvim/init.lua" -c "$dv" -c "tabonly"
+    ;;
+
+  view|pager)
+    if (( stat_only )); then
+      header
+      echo
+      git_d --stat=200 "${range[@]}" -- "${paths[@]}" | sed '$d'
+      exit 0
+    fi
+    if [[ $mode == pager ]]; then
+      {
+        header
+        echo
+        git_d --color=always --stat=200 "${range[@]}" -- "${paths[@]}"
+        echo
+        git_d --color=always "${diff_opts[@]}" "${range[@]}" -- "${paths[@]}"
+      } | pager
+    else
+      # パイプ / Claude Code から呼ばれたとき: 色なし・ページャなし
+      header
+      echo
+      git_d --stat=200 "${range[@]}" -- "${paths[@]}"
+      echo
+      git_d --no-color "${diff_opts[@]}" "${range[@]}" -- "${paths[@]}"
+    fi
+    ;;
+
+  out)
+    if [[ -z "$out_file" ]]; then
+      dir="${TMPDIR:-/tmp}/git_diff"
+      mkdir -p "$dir"
+      out_file="$dir/$(basename "$PWD")_${base//\//_}.diff"
+    fi
+    {
+      header
+      echo
+      git_d --stat=200 "${range[@]}" -- "${paths[@]}"
+      echo
+      git_d --no-color "${diff_opts[@]}" "${range[@]}" -- "${paths[@]}"
+    } >"$out_file"
+    echo "$out_file ($(wc -l <"$out_file") 行)"
+    ;;
+
+  fzf)
+    command -v fzf >/dev/null || { echo "fzf が必要です" >&2; exit 1; }
+    self=$(realpath "$0")
+    # プレビューや Enter から呼ぶので、同じ条件で 1 ファイル分を出す
+    sub_args=("$base" "$target" -p "-U$context")
+    (( func )) && sub_args+=(-W)
+    (( whole )) && sub_args+=(-A)
+    (( ignore_ws )) && sub_args+=(-w)
+    (( worktree )) && sub_args+=(-t)
+    sub=$(printf '%q ' "$self" "${sub_args[@]}")
+    preview_diff=$(printf '%q ' git --no-pager diff --color=always "${diff_opts[@]}" "${range[@]}")
+    right_rev=$([[ $worktree == 1 ]] && echo "" || echo "$target")
+
+    git_d --numstat --no-renames "${range[@]}" -- "${paths[@]}" \
+      | awk -F'\t' '{ printf "+%s\t-%s\t%s\n", $1, $2, $3 }' \
+      | fzf --ansi --no-sort --reverse --delimiter '\t' --tabstop 7 \
+          --header "$base ... $target | Enter: 全表示  Ctrl-O: nvim 左右比較  Esc: 終了" \
+          --preview "$preview_diff -- {3}" \
+          --preview-window 'right,65%,wrap' \
+          --bind "enter:execute($sub -- {3} < /dev/tty > /dev/tty)" \
+          --bind "ctrl-o:execute(GIT_DIFF_MB=$mb GIT_DIFF_RIGHT=$right_rev $(printf '%q' "$self") --nvim-diff {3} < /dev/tty > /dev/tty)"
+    ;;
+
+  review)
+    command -v claude >/dev/null || { echo "claude コマンドが見つかりません" >&2; exit 1; }
+    cmd="git_diff $base"
+    [[ "$target" != HEAD ]] && cmd+=" $target"
+    cmd+=" -U$context"
+    (( worktree )) && cmd+=" -t"
+    (( ${#paths[@]} )) && cmd+=" -- ${paths[*]}"
+    exec claude "\`$cmd -s\` で変更ファイル一覧を確認し、\`$cmd -- <path>\` でファイルごとに差分を読んでレビューしてください。バグ・考慮漏れ・既存コードとの不整合を優先して指摘してください。"
+    ;;
+esac
