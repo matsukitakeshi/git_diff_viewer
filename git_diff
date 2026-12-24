@@ -34,7 +34,9 @@ usage() {
   cat <<'EOF'
 使い方: git_diff [base] [target] [options] [-- path...]
 
-  base             比較元ブランチ (省略時: develop → main → master の順で探す)
+  base             比較元ブランチ (省略時: 今のブランチの PR の base → develop → main → master)
+                   ※ 比較前に origin から fetch し、ローカルと origin/ の新しい方を使う
+                     (ローカルの develop が古くて関係ない差分が混ざるのを防ぐ)
   target           比較先 (省略時: 現在のブランチ)
                    ※ develop にいて `git_diff feature/xxx` のように先に進んでいる
                      ブランチを渡した場合は、自動で develop...feature/xxx として扱う
@@ -58,7 +60,11 @@ usage() {
   -s, --stat       変更ファイル一覧と増減行数だけ表示
   -t, --wt         未コミットの変更も含める (merge-base → 作業ツリー)
 
+PR:
+  --pr N, #N       PR 番号 (または URL) から GitHub と同じ base / head で比較
+
 モード:
+  -n, --no-fetch   origin から fetch しない (オフライン時など)
   -p, --pager      nvim ではなく less / delta でテキスト表示
   -f, --fzf        fzf でファイルを選びながらプレビュー
                      Enter: そのファイルの差分をページャで全表示
@@ -72,6 +78,7 @@ usage() {
 例:
   git_diff                      # develop との差分
   git_diff develop feature/xxx  # 今のブランチに関係なく develop...feature/xxx
+  git_diff --pr 123             # PR #123 を GitHub と同じ範囲で
   git_diff main -U 50           # main との差分を前後 50 行付きで
   git_diff develop -f           # ファイル単位で見る
   git_diff develop -- src/api   # src/api 以下だけ
@@ -87,6 +94,38 @@ resolve_ref() {
   return 1
 }
 
+has_ref() { git rev-parse --verify -q "$1^{commit}" >/dev/null; }
+
+# ローカルと origin/ の両方があれば新しい方を返す
+# (ローカルの develop が古いと merge-base が古くなり、他の人の変更まで差分に入るため)
+newest_ref() {
+  local name="$1" remote
+  case "$name" in
+    origin/*|HEAD|*^*|*~*) resolve_ref "$name"; return ;;
+  esac
+  remote="origin/$name"
+  if has_ref "$name" && has_ref "$remote"; then
+    if git merge-base --is-ancestor "$remote" "$name"; then
+      echo "$name"   # ローカルの方が進んでいる (未 push のコミットあり) か同じ
+    else
+      [[ -t 2 ]] && echo "※ ローカルの $name は origin より古いので $remote を使います" >&2
+      echo "$remote"
+    fi
+  else
+    resolve_ref "$name"
+  fi
+}
+
+# 比較に使うブランチを origin から取得 (失敗しても手元の情報で続行)
+fetch_branch() {
+  (( no_fetch )) && return 0
+  git remote get-url origin >/dev/null 2>&1 || return 0
+  local name="${1#origin/}"
+  case "$name" in HEAD|*^*|*~*) return 0 ;; esac
+  git rev-parse --verify -q "$name^{commit}" >/dev/null && [[ "$name" =~ ^[0-9a-f]{7,40}$ ]] && return 0
+  timeout 20 git fetch -q origin "$name" 2>/dev/null || true
+}
+
 base=""
 target=""
 context=20
@@ -96,6 +135,8 @@ ignore_ws=0
 stat_only=0
 worktree=0
 review=0
+no_fetch=0
+pr=""
 mode="view"
 out_file=""
 paths=()
@@ -113,14 +154,18 @@ while [[ $# -gt 0 ]]; do
     -f|--fzf) mode="fzf" ;;
     -p|--pager) mode="pager" ;;
     -r|--review) review=1 ;;
+    -n|--no-fetch) no_fetch=1 ;;
+    --pr) pr="$2"; shift ;;
+    --pr=*) pr="${1#--pr=}" ;;
     -o|--out)
       mode="out"
       if [[ $# -gt 1 && "$2" != -* ]]; then out_file="$2"; shift; fi ;;
     --) shift; paths=("$@"); break ;;
     -*) echo "不明なオプション: $1" >&2; usage >&2; exit 1 ;;
     *)
-      if [[ -z "$base" ]]; then base="$1"
-      elif [[ -z "$target" && ${#paths[@]} -eq 0 ]] && resolve_ref "$1" >/dev/null; then target="$1"
+      if [[ -z "$base" && "$1" =~ ^#[0-9]+$ ]]; then pr="${1#\#}"
+      elif [[ -z "$base" ]]; then base="$1"
+      elif [[ -z "$target" && ${#paths[@]} -eq 0 ]] && { resolve_ref "$1" >/dev/null || [[ ! -e "$1" ]]; }; then target="$1"
       else paths+=("$1"); fi ;;
   esac
   shift
@@ -129,18 +174,42 @@ done
 git rev-parse --git-dir >/dev/null 2>&1 || { echo "git リポジトリではありません" >&2; exit 1; }
 cd "$(git rev-parse --show-toplevel)"
 
+# --pr: GitHub の PR と同じ base / head で比較する
+if [[ -n "$pr" ]]; then
+  pr="${pr##*/pull/}"; pr="${pr%%[/#?]*}"
+  command -v gh >/dev/null || { echo "--pr には gh コマンドが必要です" >&2; exit 1; }
+  pr_base=$(gh pr view "$pr" --json baseRefName -q .baseRefName) || exit 1
+  echo "PR #$pr ($pr_base ← head) を取得中..." >&2
+  git fetch -q origin "$pr_base" "+refs/pull/$pr/head:refs/remotes/origin/pr/$pr" \
+    || { echo "PR #$pr を取得できませんでした" >&2; exit 1; }
+  base="origin/$pr_base"
+  target="origin/pr/$pr"
+fi
+
+# base を省略した場合: 今のブランチに PR があればその base、無ければ develop → main → master
+if [[ -z "$base" && -z "$target" ]] && command -v gh >/dev/null \
+    && pr_base=$(timeout 8 gh pr view --json baseRefName -q .baseRefName 2>/dev/null) && [[ -n "$pr_base" ]]; then
+  base="$pr_base"
+fi
 if [[ -z "$base" ]]; then
   for b in develop main master; do
-    if ref=$(resolve_ref "$b"); then base="$ref"; break; fi
+    if resolve_ref "$b" >/dev/null; then base="$b"; break; fi
   done
   [[ -n "$base" ]] || { echo "base ブランチが見つかりません。引数で指定してください" >&2; exit 1; }
-else
-  ref=$(resolve_ref "$base") || { echo "ブランチが見つかりません: $base" >&2; exit 1; }
-  base="$ref"
+fi
+
+if [[ -z "$pr" ]]; then
+  fetch_branch "$base"
+  [[ -n "$target" ]] && fetch_branch "$target"
+  base_ref=$(newest_ref "$base") || { echo "ブランチが見つかりません: $base" >&2; exit 1; }
+  base="$base_ref"
 fi
 
 if [[ -n "$target" ]]; then
-  target=$(resolve_ref "$target")
+  if [[ -z "$pr" ]]; then
+    target_ref=$(newest_ref "$target") || { echo "ブランチが見つかりません: $target" >&2; exit 1; }
+    target="$target_ref"
+  fi
   worktree=0
 elif [[ "$(git rev-parse "$base")" != "$(git rev-parse HEAD)" ]] \
     && git merge-base --is-ancestor HEAD "$base"; then
@@ -148,7 +217,12 @@ elif [[ "$(git rev-parse "$base")" != "$(git rev-parse HEAD)" ]] \
   # = 「今のブランチ...指定したブランチ」を見たいはず
   target="$base"
   base=$(git rev-parse --abbrev-ref HEAD)
-  [[ "$base" == HEAD ]] && base=$(git rev-parse --short HEAD)
+  if [[ "$base" == HEAD ]]; then
+    base=$(git rev-parse --short HEAD)
+  else
+    fetch_branch "$base"
+    base=$(newest_ref "$base")
+  fi
   worktree=0
 else
   target=HEAD
@@ -276,7 +350,7 @@ case "$mode" in
     command -v fzf >/dev/null || { echo "fzf が必要です" >&2; exit 1; }
     self=$(realpath "$0")
     # プレビューや Enter から呼ぶので、同じ条件で 1 ファイル分を出す
-    sub_args=("$base" "$target" -p "-U$context")
+    sub_args=("$base" "$target" -p -n "-U$context")
     (( func )) && sub_args+=(-W)
     (( whole )) && sub_args+=(-A)
     (( ignore_ws )) && sub_args+=(-w)

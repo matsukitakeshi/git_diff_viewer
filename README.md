@@ -3,6 +3,8 @@
 ブランチ間の差分を、GitHub のように折りたたまず、前後の文脈付きでターミナルから見るためのコマンド。
 
 - 比較範囲は GitHub の PR と同じ `merge-base(base, target)..target`
+  - 比較前に origin から fetch し、ローカルと `origin/` の新しい方を使うので、ローカルの develop が古くても関係ない差分が混ざらない
+  - base を省略すると、今のブランチに PR があればその base ブランチを使う (gh が必要)
 - 端末では専用設定の Neovim + [diffview.nvim](https://github.com/sindrets/diffview.nvim) で、ファイルツリー + 左右比較を表示 (折りたたみ無し)
   - 普段の nvim 設定には一切依存しない / 影響しない (`NVIM_APPNAME=git_diff` で分離)
   - プラグインは初回起動時に `~/.local/share/git_diff/` へ自動インストール
@@ -28,12 +30,14 @@ git_diff                              # develop (無ければ main / master) と
 git_diff main                         # main との差分
 git_diff develop feature/xxx          # 今のブランチに関係なく develop...feature/xxx
 git_diff feature/xxx                  # develop 上で実行した場合は develop...feature/xxx として扱う
+git_diff --pr 123                     # PR #123 を GitHub と同じ base / head で (gh が必要)
 git_diff develop -- src/api           # パスで絞り込み
 git_diff develop -s                   # 変更ファイル一覧
 git_diff develop -p                   # less / delta でテキスト表示
 git_diff develop -f                   # fzf でファイルを選びながらプレビュー
 git_diff develop -o                   # プレーンな差分をファイルに保存
 git_diff develop -r                   # Claude Code に差分をレビューさせる
+git_diff develop -n                   # fetch しない (オフライン時など)
 ```
 
 オプションの一覧は `git_diff -h`。
