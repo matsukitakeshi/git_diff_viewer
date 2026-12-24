@@ -169,7 +169,7 @@ end
 
 -- Claude が書いたパス (ファイル名だけ / 途中から / 絶対パス) を実在するファイルに解決する
 -- 差分に含まれるファイルを優先し、見つからなければ nil
-local function resolve_path(p)
+local function resolve_one(p)
   p = p:gsub("^%./", "")
   local root = repo_root()
   if p:sub(1, #root + 1) == root .. "/" then
@@ -188,6 +188,12 @@ local function resolve_path(p)
     end
   end
   return nil
+end
+
+local function resolve_path(p)
+  -- Markdown の強調 (_path_ / __path__) で先頭に付いた _ は外す (__init__.py などはそのまま優先)
+  local stripped = p:gsub("^_+", "")
+  return resolve_one(p) or (stripped ~= p and stripped ~= "" and resolve_one(stripped)) or nil
 end
 
 -- 行内のファイル参照を全部拾う
@@ -282,24 +288,81 @@ local function place_in_view(view, ref, focus)
   end
 end
 
--- 差分に含まれないファイルは別タブで開く
+-- 差分に含まれないファイルは、差分画面の上にプレビュー窓で表示する (比較先 (target) 側の内容)
+local preview_win
+
+local function close_preview()
+  if preview_win and vim.api.nvim_win_is_valid(preview_win) then
+    vim.api.nvim_win_close(preview_win, true)
+  end
+  preview_win = nil
+end
+
+local function file_lines(path)
+  local d = diff_info()
+  if not d.worktree then
+    local out = vim.fn.systemlist({ "git", "-C", repo_root(), "show", d.target .. ":" .. path })
+    if vim.v.shell_error == 0 then
+      return out
+    end
+  end
+  local file = repo_root() .. "/" .. path
+  if vim.fn.filereadable(file) == 1 then
+    return vim.fn.readfile(file)
+  end
+end
+
 local function open_outside(ref, focus)
-  local root = repo_root()
-  local file = root .. "/" .. ref.path
-  if vim.fn.filereadable(file) == 0 then
+  local lines = file_lines(ref.path)
+  if not lines then
     vim.notify("ファイルが見つかりません: " .. ref.path, vim.log.levels.WARN)
     return
   end
-  if not focus then
-    vim.notify(ref.path .. " は差分に含まれていません (<CR> で開く)", vim.log.levels.INFO)
-    return
+  close_preview()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].bufhidden = "wipe"
+  local ft = vim.filetype.match({ filename = ref.path, buf = buf })
+  if ft then
+    vim.bo[buf].filetype = ft
   end
-  vim.cmd("tabedit " .. vim.fn.fnameescape(file))
-  vim.keymap.set("n", "q", "<cmd>tabclose<cr>", { buffer = 0, nowait = true })
-  local l1 = math.min(ref.l1 or 1, vim.api.nvim_buf_line_count(0))
-  vim.api.nvim_win_set_cursor(0, { l1, 0 })
-  vim.cmd("normal! zz")
-  highlight(0, l1, ref.l1 and ref.l2 or l1)
+  vim.keymap.set("n", "q", close_preview, { buffer = buf, nowait = true, desc = "プレビューを閉じる" })
+  vim.keymap.set("n", "<Esc>", close_preview, { buffer = buf, nowait = true, desc = "プレビューを閉じる" })
+
+  -- ファイルツリーと Claude パネルの間 (差分の領域) に重ねる
+  local left, right = 0, vim.o.columns
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local cfg = vim.api.nvim_win_get_config(w)
+    if cfg.relative == "" then
+      local pos = vim.api.nvim_win_get_position(w)
+      local b = vim.api.nvim_win_get_buf(w)
+      if w == chat_win then
+        right = math.min(right, pos[2] - 1)
+      elseif vim.bo[b].filetype == "DiffviewFiles" then
+        left = math.max(left, pos[2] + vim.api.nvim_win_get_width(w) + 1)
+      end
+    end
+  end
+  preview_win = vim.api.nvim_open_win(buf, focus, {
+    relative = "editor",
+    row = 1,
+    col = left,
+    width = math.max(30, right - left - 2),
+    height = math.max(5, vim.o.lines - 5),
+    border = "rounded",
+    title = (" %s (差分外のファイル)  q:閉じる "):format(ref.path),
+    title_pos = "center",
+    zindex = 40,
+  })
+  vim.wo[preview_win].number = true
+  vim.wo[preview_win].cursorline = true
+  vim.wo[preview_win].wrap = false
+  vim.wo[preview_win].foldenable = false
+  local l1 = math.min(ref.l1 or 1, #lines)
+  vim.api.nvim_win_set_cursor(preview_win, { math.max(1, l1), 0 })
+  vim.api.nvim_win_call(preview_win, function() vim.cmd("normal! zz") end)
+  highlight(buf, l1, ref.l1 and ref.l2 or l1)
 end
 
 function M.jump(ref, focus)
@@ -308,6 +371,7 @@ function M.jump(ref, focus)
   if not view then
     return open_outside(ref, focus)
   end
+  close_preview()
   if view.cur_entry and view.cur_entry.path == ref.path then
     return place_in_view(view, ref, focus)
   end
@@ -345,6 +409,7 @@ function M.jump_cursor_ref(focus)
   local line = vim.api.nvim_get_current_line()
   local found = parse_refs(line)
   if #found == 0 then
+    last_ref_key = nil
     if focus then
       vim.notify("この行にファイルへの参照がありません", vim.log.levels.INFO)
     end
@@ -357,7 +422,7 @@ function M.jump_cursor_ref(focus)
       ref = r
     end
   end
-  local key = ref_key(ref)
+  local key = vim.api.nvim_win_get_cursor(0)[1] .. ":" .. ref_key(ref)
   if not focus and key == last_ref_key then
     return
   end
