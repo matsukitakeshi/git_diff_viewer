@@ -48,4 +48,21 @@ git_diff develop -r                   # Claude Code に差分をレビューさ�
 | `g?` | キー一覧 |
 | `q` | 終了 |
 
+### Claude に質問する
+
+差分画面のまま、右側のパネルで Claude Code に質問できる (`claude -p` を使うので Claude Code のサブスクで動作し、API キーは不要)。
+回答中の `path:line` を読み進めると、差分画面がその箇所へ移動してハイライトされる。
+
+| キー | 動作 |
+|---|---|
+| `<Space>a` | カーソル行 / ビジュアル選択範囲について質問 |
+| `<Space>r` | 差分全体をレビュー (`git_diff -r` で起動時に実行) |
+| `<Space>p` | パネルの表示切替 |
+| `<Space>n` | 新しい会話を始める |
+| `]r` / `[r` | 回答に出てきた参照箇所を順に移動 |
+| パネル内 `<CR>` / `i` / `<C-c>` / `q` | 該当箇所へ移動 / 続けて質問 / 中止 / 閉じる |
+
+Claude はファイルの読み取りと `git diff` / `git log` / `git show` / `git blame` だけを許可されており、ファイルの編集はしない。
+モデルを指定したい場合は `GIT_DIFF_CLAUDE_MODEL=sonnet git_diff` のように環境変数で指定する。
+
 Nerd Font を使っていない端末では `GIT_DIFF_NO_ICONS=1` でアイコンを無効化できる。

@@ -77,3 +77,7 @@ vim.api.nvim_create_autocmd("FileType", {
   end,
 })
 
+
+-- Claude への質問パネル (<Leader>a で質問、<Leader>r で差分全体をレビュー)
+vim.opt.rtp:prepend(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h"))
+require("git_diff_ask").setup()

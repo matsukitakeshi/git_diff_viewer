@@ -43,6 +43,12 @@ usage() {
   Tab / S-Tab: 次 / 前のファイル   ]c / [c: 次 / 前の変更   Enter: ファイルを開く
   <Space>e: ファイルツリー表示切替   g?: キー一覧   q: 終了
 
+  Claude に質問 (Claude Code のサブスクで動作、API キー不要):
+  <Space>a: カーソル行 / 選択範囲について質問   <Space>r: 差分全体をレビュー
+  <Space>p: パネル表示切替   <Space>n: 新しい会話   ]r / [r: 回答中の参照箇所へ移動
+  パネル内: カーソルを動かすと回答中の `path:line` へ差分画面が追従、<CR>: 移動
+            i: 続けて質問   <C-c>: 中止   q: 閉じる
+
 表示:
   -U N             前後に表示する行数 (デフォルト: 20)
   -W, --func       変更を含む関数全体を表示
@@ -57,7 +63,7 @@ usage() {
                      Enter: そのファイルの差分をページャで全表示
                      Ctrl-O: nvim の左右比較 (折りたたみ無し) で開く
   -o, --out [FILE] プレーンな差分をファイルに保存してパスを表示 (Claude に読ませる用)
-  -r, --review     Claude Code (サブスク) を起動して差分をレビューさせる
+  -r, --review     画面を開くと同時に、右のパネルで Claude に差分全体をレビューさせる
   -h, --help       このヘルプ
 
 ページャ (less) 内: n / N で次 / 前のファイルへジャンプ、/ で検索、q で終了
@@ -88,6 +94,7 @@ whole=0
 ignore_ws=0
 stat_only=0
 worktree=0
+review=0
 mode="view"
 out_file=""
 paths=()
@@ -104,7 +111,7 @@ while [[ $# -gt 0 ]]; do
     -t|--wt) worktree=1 ;;
     -f|--fzf) mode="fzf" ;;
     -p|--pager) mode="pager" ;;
-    -r|--review) mode="review" ;;
+    -r|--review) review=1 ;;
     -o|--out)
       mode="out"
       if [[ $# -gt 1 && "$2" != -* ]]; then out_file="$2"; shift; fi ;;
@@ -216,7 +223,11 @@ case "$mode" in
     fi
     dv="DiffviewOpen $rev"
     (( ${#paths[@]} )) && dv+=" -- ${paths[*]}"
-    exec env NVIM_APPNAME=git_diff nvim -u "$script_dir/nvim/init.lua" -c "$dv" -c "tabonly"
+    nvim_args=(-c "$dv" -c "tabonly")
+    (( review )) && nvim_args+=(-c "lua vim.defer_fn(function() require('git_diff_ask').review() end, 300)")
+    # Claude パネルに比較情報を渡す
+    export GIT_DIFF_BASE="$base" GIT_DIFF_TARGET="$target" GIT_DIFF_MB="$mb" GIT_DIFF_WT="$worktree"
+    exec env NVIM_APPNAME=git_diff nvim -u "$script_dir/nvim/init.lua" "${nvim_args[@]}"
     ;;
 
   view|pager)
@@ -283,13 +294,4 @@ case "$mode" in
           --bind "ctrl-o:execute(GIT_DIFF_MB=$mb GIT_DIFF_RIGHT=$right_rev $(printf '%q' "$self") --nvim-diff {3} < /dev/tty > /dev/tty)"
     ;;
 
-  review)
-    command -v claude >/dev/null || { echo "claude コマンドが見つかりません" >&2; exit 1; }
-    cmd="git_diff $base"
-    [[ "$target" != HEAD ]] && cmd+=" $target"
-    cmd+=" -U$context"
-    (( worktree )) && cmd+=" -t"
-    (( ${#paths[@]} )) && cmd+=" -- ${paths[*]}"
-    exec claude "\`$cmd -s\` で変更ファイル一覧を確認し、\`$cmd -- <path>\` でファイルごとに差分を読んでレビューしてください。バグ・考慮漏れ・既存コードとの不整合を優先して指摘してください。"
-    ;;
 esac
