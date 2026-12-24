@@ -78,6 +78,26 @@ vim.api.nvim_create_autocmd("FileType", {
 })
 
 
+-- 境界線を矢印の方向へ動かす (カーソルのある窓の境界が動く)
+--   右隣に窓があれば右側の線、一番右の窓 (Claude パネル) なら左側の線を動かす
+local function move_border(dir)
+  local step = vim.v.count1 * 5
+  local has_right = vim.fn.winnr("l") ~= vim.fn.winnr()
+  local grow = (dir == "right") == has_right
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_width(win, math.max(10, vim.api.nvim_win_get_width(win) + (grow and step or -step)))
+  -- ファイルツリー / Claude パネル (幅固定の窓) を動かしたときは、差分の左右を等分し直す
+  if vim.wo[win].winfixwidth then
+    vim.cmd("wincmd =")
+  end
+end
+for _, lhs in ipairs({ "<C-Left>", "<A-h>" }) do
+  vim.keymap.set("n", lhs, function() move_border("left") end, { desc = "境界線を左へ" })
+end
+for _, lhs in ipairs({ "<C-Right>", "<A-l>" }) do
+  vim.keymap.set("n", lhs, function() move_border("right") end, { desc = "境界線を右へ" })
+end
+
 -- Claude への質問パネル (<Leader>a で質問、<Leader>r で差分全体をレビュー)
 vim.opt.rtp:prepend(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h"))
 require("git_diff_ask").setup()

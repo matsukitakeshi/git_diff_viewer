@@ -95,6 +95,7 @@ function M.open()
   wo.conceallevel = 2
   wo.winfixwidth = true
   wo.diff = false
+  vim.cmd("wincmd =")
   idle_status()
   vim.api.nvim_set_current_win(prev)
   return chat_win
